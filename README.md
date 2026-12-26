@@ -1,10 +1,10 @@
 # 360-multicam
 
-Turn one 360° video into a multi-camera edit: the camera sits in the middle of a conversation, and you get a Premiere sequence that cuts to whoever is speaking.
+Edit Insta360 `.insv` 360° footage as flat shots or speaker-following multi-camera sequences.
 
 ![multicam360 pipeline](docs/img/pipeline.svg)
 
-`multicam360` reads an Insta360 `.insv` file, stitches it with the camera's own factory calibration, finds the people, renders a 4K wide master per person, detects who is speaking, and writes a Premiere Pro sequence (FCP7 XML) where every cut follows the speaker and every shot carries a Scale/Position framing you can still adjust without re-rendering.
+`multicam360` reads an Insta360 `.insv` file, stitches both fisheyes with the camera's factory calibration, tracks people, detects who is speaking, and outputs either a Premiere Pro multi-camera sequence (FCP7 XML) or angle-driven 4K flat renders (`multicam360.aim`).
 
 Two modes:
 
@@ -15,7 +15,7 @@ Two modes:
 
 ## Stitching
 
-The camera writes its factory lens calibration into every `.insv`. multicam360 reads it, projects both fisheyes with that model, and aligns the overlap with optical flow, so people sitting on the seam stay one person instead of a transparent double. The same seam treatment runs on moving views (tracking angles, the panorama swap below).
+The camera writes its factory lens calibration into every `.insv`. multicam360 reads it, projects both fisheyes with that model, and aligns the overlap with optical flow so people on the seam stay one person instead of a double image. In `band2` mode, the stitch cut shifts within ±5° toward higher-confidence regions (`MULTICAM360_CUT_MAX`) and avoids wide low-frequency blending where the two lenses disagree (`MULTICAM360_LOW_CONF`), keeping close subjects sharper. Dynamic renders operate directly on YUV420p planes to avoid repeated color conversions.
 
 ![seam: plain blend vs. flow-aligned](docs/img/seam.jpg)
 
@@ -73,6 +73,21 @@ python -m multicam360.swap place-script results.json "Edit"   # new top track, s
 
 The swap renders use the same seam treatment as the panorama, including optical-flow alignment while the view moves.
 
+## Edit by angles (`multicam360.aim`)
+
+For vlog or handheld 360° cuts where you want to pick framing first and render 4K only once at the end, `multicam360.aim` keeps camera directions as `[yaw, pitch, hfov]` numbers:
+
+```bash
+python -m multicam360.aim scan job.json --host <ssh-host>   # read .lrv proxies, detect faces/speakers, build contact sheets
+python -m multicam360.aim bake job.json --host <ssh-host>   # render 4K equirectangular previews with ±3 s handles
+python -m multicam360.aim note job.json                     # export flat preview MP4 + cut spec JSON
+python -m multicam360.aim again job.json --spec edited.json # import edited cuts and angles into a new job
+python -m multicam360.aim flat edited.aim.json --host <ssh-host>  # final 4K rectilinear renders from original .insv
+```
+
+- `scan` uses the camera's `.lrv` proxy and optional diarized transcript (`talk`) to propose speaker-following shots and mouth-check sheets (`mouth_<cut>.jpg`).
+- `bake` and `flat` cache outputs by cut range, stabilization path, angle, and active render settings (`MULTICAM360_*`). Running with `--host` syncs `multicam360/*.py` and forwards `MULTICAM360_*` variables to the remote Mac.
+
 ## Configuration (optional)
 
 `~/.config/multicam360/config.json` (each key can also be an environment variable):
@@ -82,6 +97,7 @@ The swap renders use the same seam treatment as the panorama, including optical-
 | `remote_host` | `MULTICAM360_REMOTE_HOST` | default host for remote test runs (`tests/*.sh --remote`) |
 | `remote_dir` | `MULTICAM360_REMOTE_DIR` | code location on the remote host (default `multicam360`) |
 | `nas_host` | `MULTICAM360_NAS_HOST` | ssh host for `nas:/path/...` inputs (only the requested range is copied) |
+| `nas_lan` | `MULTICAM360_NAS_LAN` | optional LAN address tried before `nas_host` (falls back automatically if unreachable) |
 | `nas_ffmpeg` | `MULTICAM360_NAS_FFMPEG` | ffmpeg on the NAS (default `/usr/bin/ffmpeg`) |
 | `test_nas_src` | `MULTICAM360_TEST_NAS_SRC` | an `.insv` on the NAS for the NAS probe test |
 

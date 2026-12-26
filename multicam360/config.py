@@ -26,6 +26,23 @@ def nas_host():
     return h
 
 
+_NAS = None
+
+
+def nas_ssh():
+    """NAS로 가는 ssh 명령의 앞부분. 같은 건물 안 주소(MULTICAM360_NAS_LAN 또는 config의 nas_lan)가 통하면 그쪽으로 간다.
+    VPN을 거치지 않아 원본 구간을 3배 빨리 받는다(LAN 실측: 45 → 140MB/s). 안 통하면 평소 길로 간다."""
+    global _NAS
+    if _NAS is None:
+        import subprocess
+        h, lan = nas_host(), os.environ.get("MULTICAM360_NAS_LAN") or _user_config().get("nas_lan")
+        fast = ["ssh", "-o", f"HostName={lan}", "-o", f"HostKeyAlias={h}", h]      # 열쇠는 평소 이름으로 확인한다
+        ok = lan and subprocess.run([fast[0], "-o", "BatchMode=yes", "-o", "ConnectTimeout=2", *fast[1:], "true"],
+                                    stdin=subprocess.DEVNULL, capture_output=True).returncode == 0
+        _NAS = fast if ok else ["ssh", h]
+    return _NAS
+
+
 def nas_ffmpeg():
     """NAS 쪽 ffmpeg 경로 (Synology 기본 /usr/bin/ffmpeg)."""
     return os.environ.get("MULTICAM360_NAS_FFMPEG") or _user_config().get("nas_ffmpeg", "/usr/bin/ffmpeg")

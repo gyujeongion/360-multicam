@@ -5,6 +5,8 @@ equirect·인물 앵글·4K 마스터가 모두 이 엔진 하나로 원본(듀�
 — ffmpeg v360(yaw/pitch)과 같은 규약이라 people.json 각도를 그대로 쓴다.
 """
 import math, os, subprocess
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 
 import cv2
 import numpy as np
@@ -30,16 +32,17 @@ ENC_TAGS = ["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "
 
 TEN_BIT = os.environ.get("MULTICAM360_10BIT", "1") == "1"      # Studio 출력과 같은 10비트(main10)
 ENC_Q = os.environ.get("MULTICAM360_ENC_Q", "70")                 # 품질 고정(VideoToolbox -q:v 1~100). 빈 값이면 비트레이트 지정
+DRAFT_Q = os.environ.get("MULTICAM360_DRAFT_Q", "55")             # 각도만 고르는 파노라마 미리보기. 70과 눈으로 같고 크기는 3분의 1(받아 오는 시간이 그만큼 준다)
 
 
-def _enc_vf():
-    fmt = "p010le" if TEN_BIT else "yuv420p"
-    vf = ",".join(x for x in (FINISH_VF, "scale=out_color_matrix=bt709:out_range=tv", f"format={fmt}") if x)
-    return ["-vf", vf] + ENC_TAGS + (["-profile:v", "main10"] if TEN_BIT else [])
+def _enc_vf(draft=False):
+    ten = TEN_BIT and not draft
+    vf = ",".join(x for x in ("" if draft else FINISH_VF, "scale=out_color_matrix=bt709:out_range=tv", f"format={'p010le' if ten else 'yuv420p'}") if x)
+    return ["-vf", vf] + ENC_TAGS + (["-profile:v", "main10"] if ten else [])
 
 
-def _enc_rate(br):
-    return ["-q:v", ENC_Q] if ENC_Q else ["-b:v", br]
+def _enc_rate(br, draft=False):
+    return ["-q:v", DRAFT_Q if draft else ENC_Q] if ENC_Q else ["-b:v", br]
 FLOW_SCALE = 0.5
 FLOW_EMA = float(os.environ.get("MULTICAM360_FLOW_EMA", "0.8"))   # M15-3: 0.6→0.8, 프레임 간 플로우 변화 6.1→0.8px
 FLOW_MAX_ELEV = float(os.environ.get("MULTICAM360_FLOW_MAX_ELEV", "55"))   # 이 고도 밖(천장·바닥 극)은 플로우 생략, 페더만
@@ -47,6 +50,7 @@ FLOW_TILE = int(os.environ.get("MULTICAM360_FLOW_TILE", "0"))              # 플
 # 이음새 합성 방식: feather = 선형 알파 / band2 = 저주파 넓게·고주파 좁게 + 플로우 신뢰도 낮은 곳은 한쪽 렌즈만
 SEAM_MODE = os.environ.get("MULTICAM360_SEAM_MODE", "band2")
 BAND2_K = float(os.environ.get("MULTICAM360_BAND2_K", "10"))       # 고주파 알파 기울기(클수록 좁은 전환)
+LOW_CONF = os.environ.get("MULTICAM360_LOW_CONF", "1") == "1"      # 두 렌즈가 안 맞는 곳은 저주파도 넓게 섞지 않는다. 섞으면 가까운 사람의 옆선에 뿌연 테가 생긴다
 BAND2_SIGMA = float(os.environ.get("MULTICAM360_BAND2_SIGMA", "6"))  # 저/고주파 분리 가우시안 σ(px)
 CONF_FB = float(os.environ.get("MULTICAM360_CONF_FB", "1.5"))      # 전후방 플로우 불일치 허용(px, 출력 해상도)
 CONF_RES = float(os.environ.get("MULTICAM360_CONF_RES", "24"))     # 정렬 후 밝기 잔차 허용(0~255)
@@ -254,9 +258,9 @@ class Projector:
         return band2_blend(I0, I1, a, conf)
 
 
-def flow_confidence(dis, g0, g1, Fs):
-    """플로우 신뢰도 0~1 (플로우 해상도). 전후방 불일치가 크거나 정렬 뒤 밝기 잔차가 큰 곳(가림·오대응)은 0."""
-    Fb = dis.calc(g1, g0, None)
+def flow_confidence(dis, g0, g1, Fs, Fb=None):
+    """플로우 신뢰도 0~1 (플로우 해상도). 전후방 불일치가 크거나 정렬 뒤 밝기 잔차가 큰 곳(가림·오대응)은 0. Fb는 미리 잰 역방향 플로우"""
+    if Fb is None: Fb = dis.calc(g1, g0, None)
     gy, gx = np.mgrid[0:g0.shape[0], 0:g0.shape[1]].astype(np.float32)
     Fbw = cv2.remap(Fb, gx + Fs[..., 0], gy + Fs[..., 1], cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
     fb_err = np.hypot(*(Fs + Fbw).transpose(2, 0, 1)) / FLOW_SCALE
@@ -266,31 +270,46 @@ def flow_confidence(dis, g0, g1, Fs):
     return cv2.GaussianBlur(c.astype(np.float32), (0, 0), 4)
 
 
-def band2_blend(I0, I1, a, conf):
+def band2_blend(I0, I1, a, conf, sigma=BAND2_SIGMA, cut=None):
     """저주파는 넓은 알파로(노출·비네팅 단차 숨김), 고주파는 좁은 전환으로(잔여 플로우 오차 블러 방지).
     신뢰도 낮은 곳은 고주파를 한쪽 렌즈에서만 가져온다(고스트 대신 한쪽 원본 선명도).
     out = L0(1−a) + L1·a + H0(1−a_hi) + H1·a_hi  =  I0 + (I1−I0)·a_hi + (L1−L0)·(a−a_hi)"""
     h, w = a.shape
-    a_hi = np.clip((a - 0.5) * BAND2_K + 0.5, 0, 1)
+    m = np.float32(.5 / BAND2_K)
+    c = np.float32(.5) if cut is None else np.clip(cut, m, np.float32(1) - m)          # 밴드 끝에서 a_hi가 0·1에 닿도록 가르는 자리를 안쪽으로 제한
+    a_hi = np.clip((a - c) * np.float32(BAND2_K) + np.float32(0.5), np.float32(0), np.float32(1))
     if conf is not None:
-        a_hi = conf * a_hi + (1 - conf) * (a >= 0.5).astype(np.float32)
+        a_hi = conf * a_hi + (1 - conf) * (a >= c).astype(np.float32)
     # 저주파는 1/4 해상도에서 블러 후 확대(σ/4) — 같은 결과에 블러 비용 1/16
     small = (max(w // 4, 1), max(h // 4, 1))
-    lo = lambda img: cv2.GaussianBlur(cv2.resize(img, small, interpolation=cv2.INTER_AREA).astype(np.float32), (0, 0), BAND2_SIGMA / 4)
+    lo = lambda img: cv2.GaussianBlur(cv2.resize(img, small, interpolation=cv2.INTER_AREA).astype(np.float32), (0, 0), sigma / 4)
     dL = cv2.resize(lo(I1) - lo(I0), (w, h), interpolation=cv2.INTER_LINEAR)          # 작은 해상도에서 float 변환
     out = cv2.blendLinear(I0, I1, 1 - a_hi, a_hi).astype(np.float32)                  # I0 + (I1−I0)·a_hi
-    out += dL * (a - a_hi)[..., None]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    lo_w = (a - a_hi) * conf if LOW_CONF and conf is not None else a - a_hi
+    out += dL * (lo_w[..., None] if I0.ndim == 3 else lo_w)
+    return np.rint(np.clip(out, 0, 255)).astype(np.uint8)
 
 
 # ---------- 영상 렌더: 디코딩 1회 → 출력 여러 개 ----------
 
-def render_many(src, outputs, start=None, dur=None, fps="30000/1001", stream_w=3840):
+def src_layout(src):
+    """원본의 형식 → (ffmpeg에서 두 렌즈를 나란히 놓는 필터, 렌즈 한쪽의 폭).
+    insv는 렌즈마다 영상 줄이 하나씩(3840), 카메라가 함께 만드는 .lrv는 한 줄에 두 렌즈가 나란히(2048x1024) 들어 있고 좌우 자리가 반대다.
+    자리만 바꾸면 같은 번호의 프레임이 insv와 0.04px 안에서 겹친다(X6 실측 2026-12-25)."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v", "-show_entries", "stream=width,height", "-of", "csv=p=0", src],
+                         capture_output=True, text=True, check=True).stdout.split()
+    w, h = (int(x) for x in out[0].strip(",").split(",")[:2])
+    if w == 2 * h:
+        return "[0:v:0]split[la][lb];[la]crop=iw/2:ih:iw/2:0[l0];[lb]crop=iw/2:ih:0:0[l1];[l0][l1]hstack", h
+    return "[0:0][0:1]hstack", w
+
+
+def render_many(src, outputs, start=None, dur=None, fps="30000/1001"):
     """outputs: [(Projector, out_path, bitrate)]. 원본을 한 번만 디코딩해 모든 출력에 동시에 쓴다."""
-    S = stream_w
+    pair_vf, S = src_layout(src)
     dec = ["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox"] + (["-ss", str(start)] if start is not None else []) + \
           (["-t", str(dur)] if dur is not None else []) + \
-          ["-i", src, "-filter_complex", f"[0:0][0:1]hstack,{DEC_COLOR},format=bgr24[v]", "-map", "[v]", "-f", "rawvideo", "-"]
+          ["-i", src, "-filter_complex", f"{pair_vf},{DEC_COLOR},format=bgr24[v]", "-map", "[v]", "-f", "rawvideo", "-"]
     encs = []
     for pj, path, br in outputs:
         encs.append(subprocess.Popen(
@@ -322,9 +341,19 @@ def render_many(src, outputs, start=None, dur=None, fps="30000/1001", stream_w=3
 # 동적 렌더 이음새: band2 = 카메라에 붙은 이음새 띠에서 플로우 정렬 + 2밴드 합성 / feather = 가중치 페더만
 DYN_SEAM = os.environ.get("MULTICAM360_DYN_SEAM", "band2")
 SEAM_PPD = 12          # 이음새 띠 플로우 해상도(px/도) — 정적 렌더 플로우 해상도(70°·1920폭 출력의 절반)와 같다
+FLOW_EVERY = int(os.environ.get("MULTICAM360_FLOW_EVERY", "5"))      # seam="flow"는 다섯 장에 한 번 잰다. 두 렌즈의 어긋남은 천천히 변한다
+SEAM_EVERY = int(os.environ.get("MULTICAM360_SEAM_EVERY", "2"))      # seam="band2"가 이음새를 다시 재는 간격(장). 사이 장은 앞의 것을 쓴다
 SEAM_HALF = 12         # 띠 반폭(도). 겹침 띠(약 ±7°)를 덮는다
 SEAM_MARGIN = 24       # 보이는 열 앞뒤 여유(px, 2°) — DIS 가장자리 오차가 쓰는 곳까지 오지 않게
+CUT_MAX = float(os.environ.get("MULTICAM360_CUT_MAX", "5"))        # 두 렌즈를 가르는 자리를 고리에서 옮길 수 있는 폭(도). 0이면 늘 고리 위에서 가른다
+CUT_STAY = float(os.environ.get("MULTICAM360_CUT_STAY", "1"))      # 지난번 자리에서 끝까지 옮길 때 드는 값. 클수록 자리를 덜 옮긴다(0.3이면 끊김은 더 줄지만 자리가 네 배 흔들린다)
+CUT_EMA = float(os.environ.get("MULTICAM360_CUT_EMA", "0.8"))       # 가르는 자리가 새 길로 옮겨 가는 빠르기(한 장에 남는 옛 자리의 몫)
+WIDE_REACH = float(os.environ.get("MULTICAM360_WIDE_REACH", "60"))  # 가까운 것 때문에 두 렌즈가 어긋난 양을 고리에서 이 각도(도)까지 나눠 편다. 섞이는 띠(±7도) 안에서만 메우면 20cm 앞의 얼굴은 그 안에서 폭이 4할 가까이 눌린다. 0이면 띠 안에서만
+WIDE_HOLD = 8.0        # 고리에서 이 각도(도) 안은 통째로 옮기고 그 밖에서 푼다. 섞이는 띠(±7도)보다 조금 넓게
+WIDE_SIGMA = float(os.environ.get("MULTICAM360_WIDE_SIGMA", "10"))  # 그 양을 고리를 따라 고르는 폭(도). 얼굴만 한 것만 넓게 펴고 잔 것은 띠 안에서 메운다
+WIDE_EMA = float(os.environ.get("MULTICAM360_WIDE_EMA", "0.85"))    # 한 장에 남는 옛 값의 몫. 넓은 곳이 함께 움직이므로 잰 값이 바뀌어도 툭 옮겨 가지 않게
 _STRIP_MAPS = {}
+AHEAD = int(os.environ.get("MULTICAM360_AHEAD", "8"))      # 함께 그리는 장 수
 
 
 def _strip_dirs(th_deg, ph_deg):
@@ -367,7 +396,10 @@ class SeamStrip:
         self.F = np.zeros((self.H, self.W, 2), np.float32)
         self.C = np.ones((self.H, self.W), np.float32)
         self.seen = np.zeros(self.W, bool)
-        self.dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
+        self.P = np.zeros(self.W, np.float32)          # 열마다 두 렌즈를 가르는 자리(고리에서 벗어난 도)
+        self.G, self.known, self.begun = np.zeros(self.W, np.float32), np.zeros(self.W, bool), False          # 열마다 넓게 펴는 양(near). begun: 첫 장을 그린 뒤
+        self.dis, self.back = (cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM) for _ in range(2))
+        self.pool = ThreadPoolExecutor(1)          # 역방향 플로우는 정방향과 함께 잰다
 
     def cols_for(self, th_deg):
         """보이는 이음새 점들의 θ → 덮는 열 번호(원형, 연속). 없으면 None."""
@@ -381,54 +413,136 @@ class SeamStrip:
         start, n = idx[(g + 1) % len(idx)] - SEAM_MARGIN, self.W - int(gaps[g]) + 1 + 2 * SEAM_MARGIN
         return np.arange(start, start + min(n, self.W)) % self.W
 
-    def update(self, pair, cols):
-        """현재 프레임에서 cols 열의 플로우·신뢰도를 갱신하고 (F, C) 그 열만 돌려준다."""
-        c2 = np.stack([2 * cols, 2 * cols + 1], 1).ravel()
+    def update(self, pair, cols, trust=True, steps=1):
+        """현재 프레임에서 cols 열의 플로우·신뢰도를 갱신하고 (F, C) 그 열만 돌려준다. 신뢰도를 안 쓰면 trust=False(역방향 플로우를 건너뛴다).
+        steps: 지난번 잰 뒤로 지난 장 수. 띄엄띄엄 재도 이력이 같은 빠르기로 바뀌게 한다"""
+        c0, n = 2 * int(cols[0]), 2 * len(cols)
+        if n > 2 and not ((np.diff(cols) % self.W) == 1).all():          # 이어진 열이 아니면 하나씩 고른다(느리다)
+            c2 = np.stack([2 * cols, 2 * cols + 1], 1).ravel(); take = lambda m: np.ascontiguousarray(m[:, c2])
+        else:
+            take = lambda m: np.ascontiguousarray(m[:, c0:c0 + n]) if c0 + n <= 2 * self.W else np.concatenate([m[:, c0:], m[:, :c0 + n - 2 * self.W]], 1)
         g = []
         for m1, m2 in self.maps:
-            I = cv2.remap(pair, np.ascontiguousarray(m1[:, c2]), np.ascontiguousarray(m2[:, c2]), cv2.INTER_LINEAR)
-            g.append(cv2.resize(cv2.cvtColor(I, cv2.COLOR_BGR2GRAY), (len(cols), self.H), interpolation=cv2.INTER_AREA))
+            I = cv2.remap(pair, take(m1), take(m2), cv2.INTER_LINEAR)
+            I = cv2.cvtColor(I, cv2.COLOR_BGR2GRAY) if I.ndim == 3 else cv2.convertScaleAbs(cv2.subtract(I, 16), alpha=255 / 219)      # 밝기 줄기(16-235)는 0-255로 펴서 같은 문턱을 쓴다
+            g.append(cv2.resize(I, (len(cols), self.H), interpolation=cv2.INTER_AREA))
         g0, g1 = g
         g1 = np.clip((g1.astype(np.float32) - g1.mean()) * (g0.std() / (g1.std() + 1e-6)) + g0.mean(), 0, 255).astype(np.uint8)
+        Fb = self.pool.submit(self.back.calc, g1, g0, None) if trust else None
         Fs = self.dis.calc(g0, g1, None)
-        if FLOW_SMOOTH > 0:
-            Fs = cv2.GaussianBlur(Fs, (0, 0), FLOW_SMOOTH * FLOW_SCALE)
+        if FLOW_SMOOTH > 0:          # 넓게 고르는 일이라 1/4로 줄여서 한다(같은 결과에 시간 1/8)
+            h, w = Fs.shape[:2]
+            Fs = cv2.resize(cv2.GaussianBlur(cv2.resize(Fs, (max(1, w // 4), max(1, h // 4)), interpolation=cv2.INTER_AREA), (0, 0), FLOW_SMOOTH * FLOW_SCALE / 4), (w, h), interpolation=cv2.INTER_LINEAR)
         if FLOW_VCLAMP > 0:            # 시차는 이음새를 가로지르는 방향(행) — 따라가는 성분(열)은 보정 잔차 수준만
             Fs[..., 0] = np.clip(Fs[..., 0], -FLOW_VCLAMP * FLOW_SCALE, FLOW_VCLAMP * FLOW_SCALE)
         if FLOW_MAX > 0:
             mag = np.hypot(Fs[..., 0], Fs[..., 1]); lim = FLOW_MAX * FLOW_SCALE
             Fs *= np.where(mag > lim, lim / (mag + 1e-6), 1.0)[..., None]
-        C = flow_confidence(self.dis, g0, g1, Fs)
+        C = flow_confidence(self.dis, g0, g1, Fs, Fb.result()) if trust else self.C[:, cols]
         tp = self.taper[:, cols]
         F = Fs * tp[..., None]
         seen = self.seen[cols][None, :]
-        F = np.where(seen[..., None], FLOW_EMA * self.F[:, cols] + (1 - FLOW_EMA) * F, F)
-        C = np.where(seen, 0.5 * self.C[:, cols] + 0.5 * C, C)
+        k, kc = FLOW_EMA ** steps, .5 ** steps
+        F = np.where(seen[..., None], k * self.F[:, cols] + (1 - k) * F, F)
+        C = np.where(seen, kc * self.C[:, cols] + (1 - kc) * C, C)
+        if trust and CUT_MAX > 0: self.P[cols] = self._cut(C, self.P[cols], seen[0], steps) * tp[self.H // 2]
         self.F[:, cols], self.C[:, cols], self.seen[cols] = F, C, True
         self.last_cols = cols
         return F, C
 
 
+    def near(self, F, cols):
+        """열마다 넓게 펼 양(띠 px) = 가까운 것 때문에 두 렌즈가 어긋난 양의 큰 줄기. 잰 값 F는 렌즈0의 그림 자리에 적혀 있으므로,
+        두 렌즈가 반씩 옮겨 만날 때 고리 위에 오는 자리의 값을 읽는다. 프레임마다 차례대로 부른다"""
+        h, mid = F.shape[0], (F.shape[0] - 1) / 2
+        f = cv2.blur(np.ascontiguousarray(F[..., 1]), (1, SEAM_PPD))
+        x, g = np.arange(f.shape[1], dtype=np.float32)[None], f[h // 2][None]
+        for _ in range(2): g = cv2.remap(f, x, np.clip(mid - g / 2, 0, h - 1), cv2.INTER_LINEAR)
+        k = int(3 * WIDE_SIGMA * SEAM_PPD)
+        g = cv2.GaussianBlur(np.pad(g[0], k, "wrap" if len(cols) == self.W else "edge")[None], (0, 0), WIDE_SIGMA * SEAM_PPD)[0, k:-k]
+        if self.begun:          # 처음 재는 열도 지금 화면에 쓰이던 값에서 조금씩 옮겨 간다. 화면이 돌아 띠가 새로 들어와도 그림이 툭 옮겨 가지 않는다
+            was = self.spread()
+            g = WIDE_EMA * (0 if was is None else was[cols]) + (1 - WIDE_EMA) * g
+        self.G[cols], self.known[cols] = g, True
+
+    def spread(self):
+        """고리 전체의 넓게 펼 양. 아직 재지 않은 열은 양옆의 잰 열에서 이어 받는다(띠가 화면 밖으로 나가도 마지막 값이 남아 화면이 툭 옮겨 가지 않는다). 잰 열이 없으면 None"""
+        i = np.flatnonzero(self.known)
+        return np.interp(np.arange(self.W), i, self.G[i], period=self.W).astype(np.float32) if len(i) else None
+
+    def _cut(self, C, P, seen, steps):
+        """열마다 두 렌즈를 가를 자리. 두 렌즈가 안 맞는 곳(가까운 사람의 옆선, 그 뒤 배경)을 지나지 않는 길을 고른다.
+        늘 고리 위에서 가르면 그런 곳에 곧은 세로 금이 생긴다. 길은 천천히 꺾이고, 지난번 길과 고리 쪽을 조금 더 좋아한다"""
+        r, n = int(CUT_MAX * SEAM_PPD) // 2, C.shape[1]          # 행은 둘씩, 열은 넷씩 묶어 본다
+        m, mid, R = max(2, n // 4), self.H // 2, 2 * (int(CUT_MAX * SEAM_PPD) // 2) + 1
+        cost = 1 - cv2.resize(np.ascontiguousarray(cv2.blur(C, (1, 2 * SEAM_PPD))[mid - 2 * r:mid + 2 * r + 1:2]), (m, R), interpolation=cv2.INTER_AREA)      # 섞이는 폭(2도)만큼 모아서
+        ph = (np.arange(-r, r + 1) * 2 / SEAM_PPD).astype(np.float32)[:, None]
+        old, was = cv2.resize(P[None], (m, 1), interpolation=cv2.INTER_AREA), cv2.resize(seen[None].astype(np.float32), (m, 1), interpolation=cv2.INTER_AREA) > .5
+        cost += .05 * np.abs(ph) / CUT_MAX + np.where(was, CUT_STAY * np.abs(ph - old) / CUT_MAX, 0)
+        acc, back, pad, rows = cost[:, 0].copy(), [], np.full(2, np.inf, np.float32), np.arange(R)
+        for j in range(1, m):
+            e = np.concatenate([pad, acc, pad])
+            opts = np.stack([e[k:k + R] + .02 * abs(k - 2) for k in range(5)])          # 한 열에 두 칸까지 꺾인다
+            k = opts.argmin(0); back.append(k - 2)
+            acc = cost[:, j] + opts[k, rows]
+        i = int(acc.argmin()); path = [i]
+        for b in back[::-1]: i += int(b[i]); path.append(i)
+        new = cv2.GaussianBlur(cv2.resize(np.ascontiguousarray(ph[path[::-1], 0][None]), (n, 1), interpolation=cv2.INTER_LINEAR), (0, 0), 8)[0]
+        k = CUT_EMA ** steps
+        return np.where(seen, k * P + (1 - k) * new, new)
+
+
 class DynamicProjector:
     """프레임마다 바뀌는 회전 Q(뷰 좌표 → 카메라 좌표)로 렌더 (안정화·추적용).
 
-    투영 맵은 부드럽게 변하므로 1/MAP_DOWN 해상도로 계산 후 확대 — 계산량 1/16.
+    투영 맵은 부드럽게 변하므로 1/down 간격의 격자에서만 계산하고 키운다. 격자는 화면 밖으로 한 줄 더 둔다 — 안 그러면 가장자리 반 칸이
+    끝값으로 채워져 1px쯤 어긋난다(4K 평면 실측 2026-12-25: 그 전 1/4에서 최대 1.3px → 한 줄 더 두면 1/16에서도 0.07px).
     seam="band2": 이음새 플로우는 카메라에 붙은 띠(SeamStrip)에서 추정·평활하고(뷰가 돌아도 이력 유효),
     그 변위를 샘플링 방향에 합성해 원본에서 한 번만 샘플링한 뒤 2밴드로 합성한다(정적 Projector와 같은 방식).
+    seam="flow": 같은 플로우로 두 렌즈를 맞춘 뒤 2밴드 없이 페더로 합친다. 플로우만 차례로 재고 그리기는 여러 장을 함께 하므로 빠르다(파노라마 미리보기).
     seam="feather": 가중치 페더만(이력 없는 띄엄띄엄 샘플 — 안정화 앵커 추정 등).
     """
-    MAP_DOWN = 4
-
-    def __init__(self, lenses, view_dirs, stream_w=3840, seam=None):
+    def __init__(self, lenses, view_dirs, stream_w=3840, seam=None, down=4):
         self.lenses, self.S = lenses, stream_w
         self.h, self.w = view_dirs.shape[:2]
-        d = self.MAP_DOWN
-        small = cv2.resize(view_dirs.astype(np.float32), (max(2, self.w // d), max(2, self.h // d)),
-                           interpolation=cv2.INTER_LINEAR)
-        self.small = small / np.linalg.norm(small, axis=-1, keepdims=True)
+        sw, sh = max(2, round(self.w / down)), max(2, round(self.h / down))
+        self.step = self.w / sw, self.h / sh          # 격자 한 칸(px)
+        self.small = self._pad(cv2.resize(view_dirs.astype(np.float32), (sw, sh), interpolation=cv2.INTER_LINEAR))
         self.rots = lens_rotations(lenses)
         self.scale = STREAM_SCALE * stream_w / 3840
-        self.strip = SeamStrip(lenses, stream_w) if (seam or DYN_SEAM) == "band2" else None
+        self.early = seam == "flow"
+        self.strip = SeamStrip(lenses, stream_w) if self.early or (seam or DYN_SEAM) == "band2" else None
+
+    def _spread(self, th, ph, g):
+        """넓게 펴기: 화면의 자리(고리 좌표 th, ph)를 옮겨 놓을 자리와 거기서 두 렌즈를 섞는 비율. g = 그 열에서 넓게 펼 양(도).
+        두 렌즈를 띠 안에서 맞추면 그림이 섞는 비율의 기울기만큼 눌린다(가까운 얼굴은 띠 끝에서 두 배 넘게). 화면의 자리를 미리 그 반대로 옮겨 두면
+        띠 안의 그림은 제 크기로 나오고 띠가 화면에서 그만큼 넓어진다. 밀려난 만큼(g의 절반)은 띠 밖에서 WIDE_REACH까지 천천히 푼다.
+        옮겨 놓을 자리 p는 p + (½ − 섞는 비율(p))·g·ease(p) = ph 를 푼 것. 왼쪽이 p를 따라 늘 커지므로 반씩 좁혀 찾는다"""
+        cs, sn = np.cos(np.radians(th)), np.sin(np.radians(th))
+        edges = [(M[2], np.cos(L["max_fov"])) for L, M in zip(self.lenses, self.rots)]
+        def mix(p):
+            r = np.radians(p); c = np.cos(r)
+            D = np.stack([c * cs, c * sn, np.sin(r)], -1)
+            w0, w1 = (np.clip((D @ z - e) / FEATHER, 0, 1) for z, e in edges)
+            return w1 / (w0 + w1 + 1e-6)
+        ease = lambda p: np.cos(np.radians(np.clip((np.abs(p) - WIDE_HOLD) / (WIDE_REACH - WIDE_HOLD), 0, 1) * 90))
+        lo, hi = ph - np.abs(g) / 2 - .01, ph + np.abs(g) / 2 + .01
+        for _ in range(12):
+            p = (lo + hi) / 2
+            low = p + (.5 - mix(p)) * g * ease(p) < ph
+            lo, hi = np.where(low, p, lo), np.where(low, hi, p)
+        p = (lo + hi) / 2
+        return p, mix(p).astype(np.float32)
+
+    @staticmethod
+    def _pad(small):
+        small = np.pad(small, ((1, 1), (1, 1), (0, 0)), "reflect", reflect_type="odd")          # 바깥 한 줄은 안쪽 두 줄을 곧게 이어서
+        return small / np.linalg.norm(small, axis=-1, keepdims=True)
+
+    def zoom(self, hfov):
+        """평면 화면의 화각을 바꾼다(프레임마다 화각이 달라지는 컷). 격자만 다시 만든다. grid를 부르기 전에 차례대로"""
+        sh, sw = self.small.shape[0] - 2, self.small.shape[1] - 2
+        self.small = self._pad(flat_dirs(0, 0, hfov, sw, sh).astype(np.float32))
 
     def _project(self, D, k):
         L, M = self.lenses[k], self.rots[k]
@@ -439,37 +553,81 @@ class DynamicProjector:
         z = rays[:, 2] / np.linalg.norm(rays, axis=1)
         return np.nan_to_num(lx), np.nan_to_num(ly), np.clip((z - np.cos(L["max_fov"])) / FEATHER, 0, 1) * valid
 
-    def maps(self, Q, pair=None):
+    def flow(self, pair):
+        """seam="flow"의 앞 단계. 고리 전체의 (플로우, 넓게 펼 양). 끝 열을 한 번 더 붙여 ±180도에서 끊기지 않게 한다"""
+        self.turn = getattr(self, "turn", -1) + 1
+        if self.turn % FLOW_EVERY == 0:
+            self.ring, _ = self.strip.update(pair, np.arange(self.strip.W), trust=False, steps=FLOW_EVERY / 3)      # 세 장에 한 번 재던 때와 같은 빠르기로 바뀌게
+            self.seam = np.concatenate([self.ring, self.ring[:, :1]], 1)
+        if WIDE_REACH <= 0: return self.seam, None
+        self.strip.near(self.ring, np.arange(self.strip.W))          # 잰 값은 다섯 장에 한 번 바뀌어도 이것은 장마다 조금씩 따라간다
+        self.strip.begun = True
+        return self.seam, self.strip.spread()
+
+    def grid(self, Q, pair=None, flow=None):
+        """격자 위의 두 렌즈 좌표와 섞는 비율, 신뢰도. 이음새 이력(strip)을 고치므로 프레임 순서대로 불러야 한다"""
         sh, sw = self.small.shape[:2]
         D = self.small.reshape(-1, 3) @ Q.T                  # 뷰 → 카메라(렌즈0) 좌표
         (x0, y0, w0), (x1, y1, w1) = self._project(D, 0), self._project(D, 1)
         a = (w1 / (w0 + w1 + 1e-6)).astype(np.float32)
-        conf = None
+        conf = cut = None
         if self.strip is not None and pair is not None:
             band = (a > 0.001) & (a < 0.999)
             th = np.degrees(np.arctan2(D[:, 1], D[:, 0]))
             ph = np.degrees(np.arcsin(np.clip(D[:, 2], -1, 1)))
-            cols = self.strip.cols_for(th[band & (np.abs(ph) < SEAM_HALF)])
+            cols = np.arange(self.strip.W) if self.early else self.strip.cols_for(th[(np.abs(ph) < SEAM_HALF) & (band | (WIDE_REACH > 0))])      # 넓게 펴면 띠가 화면에서 넓어진다
+            F = G = None
             if cols is not None and len(cols) >= 16:
-                F, C = self.strip.update(pair, cols)
+                if self.early: (F, G), C = flow, None
+                else:
+                    self.turn = getattr(self, "turn", -1) + 1
+                    if self.turn % SEAM_EVERY == 0 or not self.strip.seen[cols].all(): F, C = self.strip.update(pair, cols, steps=SEAM_EVERY)      # 새로 보이는 열이 있으면 기다리지 않고 잰다
+                    else: F, C = self.strip.F[:, cols], self.strip.C[:, cols]
+                    if WIDE_REACH > 0: self.strip.near(F, cols)
+            if WIDE_REACH > 0 and not self.early: G, self.strip.begun = self.strip.spread(), True
+            if G is not None:          # 넓게 펴기: 화면의 자리를 먼저 옮겨 놓고 아래는 그 자리에서 그대로 한다. 두 렌즈를 맞추는 일은 달라지지 않는다
+                ph, a = self._spread(th, ph, np.clip(np.interp((th + 180) * SEAM_PPD - .5, np.arange(len(G)), G, period=len(G)) / SEAM_PPD, -2, 16))
+                if F is None: (x0, y0, _), (x1, y1, _) = (self._project(_strip_dirs(th, ph), k) for k in (0, 1))
+            if F is not None:
                 # θ → 이번에 계산한 열 안의 위치(원형), φ → 행. 띠 밖·계산 안 한 열은 플로우 0·신뢰도 1
                 cx = ((th + 180) * SEAM_PPD - 0.5 - cols[0]) % self.strip.W
                 cy = (ph + SEAM_HALF) * SEAM_PPD - 0.5
                 mx, my = cx.reshape(sh, sw).astype(np.float32), cy.reshape(sh, sw).astype(np.float32)
                 Fv = cv2.remap(F, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0).reshape(-1, 2)
-                conf = cv2.remap(C, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1)
+                if C is not None: conf = cv2.remap(C, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=1)
+                if C is not None and CUT_MAX > 0:          # 가르는 자리를 섞는 비율의 값으로 바꿔 둔다. 고리 위면 0.5
+                    Dc = _strip_dirs((cols + .5) / SEAM_PPD - 180, self.strip.P[cols])
+                    c0, c1 = self._project(Dc, 0)[2], self._project(Dc, 1)[2]
+                    cut = np.interp(cx, np.arange(len(cols)), c1 / (c0 + c1 + 1e-6), left=.5, right=.5).astype(np.float32)
                 dth, dph = Fv[:, 0] / SEAM_PPD, Fv[:, 1] / SEAM_PPD     # 띠 px → 도
                 # 정적 렌더와 같은 규약: 렌즈0은 −a·F, 렌즈1은 +(1−a)·F 만큼 옮겨 같은 장면 점을 본다
-                x0, y0, _ = self._project(_strip_dirs(th - a * dth, ph - a * dph), 0)
-                x1, y1, _ = self._project(_strip_dirs(th + (1 - a) * dth, ph + (1 - a) * dph), 1)
-        up = lambda v: cv2.resize(v.reshape(sh, sw).astype(np.float32), (self.w, self.h), interpolation=cv2.INTER_LINEAR)
-        return [up(x0), up(x1)], [up(y0), up(y1)], up(a), (None if conf is None else up(conf))
+                x0, y0, w0 = self._project(_strip_dirs(th - a * dth, ph - a * dph), 0)
+                x1, y1, w1 = self._project(_strip_dirs(th + (1 - a) * dth, ph + (1 - a) * dph), 1)
+                if self.early: a = np.where(w0 + w1 > 1e-3, w1 / (w0 + w1 + 1e-6), a).astype(np.float32)      # 아주 가까운 것은 옮겨 간 자리가 렌즈 그림 밖으로 나간다. 그 렌즈는 섞지 않는다(섞으면 빈 값이 초록 줄로 보인다)
+        return x0, y0, x1, y1, a, conf, cut
 
-    def __call__(self, pair, Q):
-        xs, ys, alpha, conf = self.maps(Q, pair)
-        self.last = (xs, ys, alpha, conf)          # 측정용(re/dyn_seam_ab.py)
-        I0 = cv2.remap(pair, xs[0], ys[0], INTERP)
-        I1 = cv2.remap(pair, xs[1], ys[1], INTERP)
+    def grow(self, g, half=False, lazy=False):
+        """격자 → 화소마다 (렌즈별 x, 렌즈별 y, 섞는 비율, 신뢰도). 순서와 상관없어 여러 장을 함께 해도 된다.
+        half: 색 줄기(가로세로 절반)의 좌표로. lazy: 한 렌즈만 보이면 그 렌즈 것만 만들고 나머지는 None"""
+        (sh, sw), (dx, dy), k = self.small.shape[:2], self.step, 2 if half else 1
+        px, py = round(dx / k), round(dy / k)
+        up = lambda v: np.ascontiguousarray(cv2.resize(v.reshape(sh, sw).astype(np.float32), (round(sw * dx / k), round(sh * dy / k)), interpolation=cv2.INTER_LINEAR)[py:py + self.h // k, px:px + self.w // k])
+        to = (lambda v: up(v / 2 - .25)) if half else up          # 색 화소의 가운데는 밝기 화소 둘의 가운데
+        x0, y0, x1, y1, a, conf, cut = g
+        if lazy and a.max() <= .001: return [to(x0), None], [to(y0), None], None, None, None
+        if lazy and a.min() >= .999: return [None, to(x1)], [None, to(y1)], None, None, None
+        return [to(x0), to(x1)], [to(y0), to(y1)], up(a), (None if conf is None else up(conf)), (None if cut is None else up(cut))
+
+    def maps(self, Q, pair=None, flow=None):
+        return self.grow(self.grid(Q, pair, flow))[:4]
+
+    def paint(self, img, xs, ys, alpha, conf, cut=None, sigma=BAND2_SIGMA):
+        """좌표대로 옮겨 두 렌즈를 합친다. img는 두 렌즈를 나란히 놓은 그림(색 3줄기 또는 한 줄기)"""
+        if alpha is None:
+            k = 0 if xs[1] is None else 1
+            return cv2.remap(img, xs[k], ys[k], INTERP)
+        I0 = cv2.remap(img, xs[0], ys[0], INTERP)
+        I1 = cv2.remap(img, xs[1], ys[1], INTERP)
         out = cv2.blendLinear(I0, I1, 1 - alpha, alpha)
         if conf is None:
             return out
@@ -478,38 +636,84 @@ class DynamicProjector:
         if not len(rows):
             return out
         y0, y1, x0, x1 = rows[0], rows[-1] + 1, cols[0], cols[-1] + 1
-        b = band2_blend(I0[y0:y1, x0:x1], I1[y0:y1, x0:x1], alpha[y0:y1, x0:x1], conf[y0:y1, x0:x1])
-        out[y0:y1, x0:x1] = np.where(m[y0:y1, x0:x1, None], b, out[y0:y1, x0:x1])
+        b = band2_blend(I0[y0:y1, x0:x1], I1[y0:y1, x0:x1], alpha[y0:y1, x0:x1], conf[y0:y1, x0:x1], sigma, None if cut is None else cut[y0:y1, x0:x1])
+        m = m[y0:y1, x0:x1]
+        out[y0:y1, x0:x1] = np.where(m[..., None] if out.ndim == 3 else m, b, out[y0:y1, x0:x1])
         return out
 
+    def __call__(self, pair, Q, flow=None, grid=None):
+        """pair: 두 렌즈를 나란히 놓은 BGR 한 장, 또는 (밝기, 색, 색) 세 줄기(yuv420p). 받은 꼴대로 돌려준다"""
+        yuv = isinstance(pair, (tuple, list))
+        if self.early and flow is None and grid is None: flow = self.flow(pair[0] if yuv else pair)
+        g = grid or self.grid(Q, pair[0] if yuv else pair, flow)
+        self.last = full = self.grow(g, lazy=True)          # 측정용(re/dyn_seam_ab.py)
+        if not yuv: return self.paint(pair, *full)
+        half = self.grow(g, half=True, lazy=True)
+        return [self.paint(pair[0], *full)] + [self.paint(c, *half, sigma=BAND2_SIGMA / 2) for c in pair[1:]]
 
-def render_dynamic(src, outputs, rot_fn, start=None, dur=None, fps="30000/1001", fps_f=30000 / 1001, stream_w=3840):
+
+def render_dynamic(src, outputs, rot_fn, start=None, dur=None, fps="30000/1001", fps_f=30000 / 1001, every=1, draft=False, yuv=False):
     """outputs: [(DynamicProjector, path, bitrate, view_fn)]. rot_fn(t) → 카메라→세계 R,
-    view_fn(t) → 뷰→세계 V. 프레임 회전 Q = Rᵀ·V (뷰 → 카메라)."""
-    S = stream_w
+    view_fn(t) → 뷰→세계 V, 또는 (V, 그 프레임의 화각). 프레임 회전 Q = Rᵀ·V (뷰 → 카메라). every=6이면 여섯 장에 한 장만(훑어보기용).
+    draft: 각도를 고르는 데만 쓸 영상. 잡음 제거와 10비트를 건너뛴다.
+    yuv: 색을 풀지 않고 원본의 형식(yuv420p) 그대로 옮긴다. 받아 올 양이 절반이라 빠르고 색 변환을 두 번 거치지 않는다"""
+    pair_vf, S = src_layout(src)
+    thin = f",framestep={every}" if every > 1 else ""
+    if every > 1:
+        fps, fps_f = f"30000/{1001 * every}", fps_f / every
     dec = ["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox"] + (["-ss", str(start)] if start is not None else []) + \
           (["-t", str(dur)] if dur is not None else []) + \
-          ["-i", src, "-filter_complex", f"[0:0][0:1]hstack,{DEC_COLOR},format=bgr24[v]", "-map", "[v]", "-f", "rawvideo", "-"]
+          ["-i", src, "-filter_complex", f"{pair_vf}{thin}," + ("format=yuv420p[v]" if yuv else f"{DEC_COLOR},format=bgr24[v]"), "-map", "[v]", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    ten = TEN_BIT and not draft
+    vf = ["-vf", ",".join(x for x in ("" if draft else "format=yuv420p10le," + FINISH_VF, f"format={'p010le' if ten else 'yuv420p'}") if x)] + ENC_TAGS + (["-profile:v", "main10"] if ten else []) if yuv else _enc_vf(draft)      # 잡음을 지우기 전에 10비트로 올려야 안개나 어두운 벽이 계단지지 않는다
     encs = []
     for pj, path, br, _ in outputs:
         encs.append(subprocess.Popen(
-            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{pj.w}x{pj.h}", "-r", fps,
+            ["ffmpeg", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "yuv420p" if yuv else "bgr24", *(ENC_TAGS if yuv else []), "-s", f"{pj.w}x{pj.h}", "-r", fps,
              "-i", "-"] + (["-ss", str(start)] if start is not None else []) + (["-t", str(dur)] if dur is not None else []) +
-            ["-i", src, "-map", "0:v", "-map", "1:a:0"] + _enc_vf() + ["-c:v", "hevc_videotoolbox"] + _enc_rate(br) + ["-tag:v", "hvc1",
+            ["-i", src, "-map", "0:v", "-map", "1:a:0"] + vf + ["-c:v", "hevc_videotoolbox"] + _enc_rate(br, draft) + ["-tag:v", "hvc1",
              "-c:a", "aac", "-b:a", "192k", "-shortest", path], stdin=subprocess.PIPE, bufsize=10 ** 8))
-    pd = subprocess.Popen(dec, stdout=subprocess.PIPE, bufsize=10 ** 8)
-    fsz, n = S * 2 * S * 3, 0
+    pd = subprocess.Popen(dec, stdout=subprocess.PIPE, bufsize=0)
+    fsz, n, ahead, free = S * 2 * S * 3 // (2 if yuv else 1), 0, AHEAD, []
+
+    def read():      # 한 장을 다 쓴 버퍼에 받는다. 매번 새로 잡으면 그것만으로 한 장에 수 ms가 든다
+        buf = free.pop() if free else np.empty(fsz, np.uint8)
+        mv, k = memoryview(buf), 0
+        while k < fsz and (r := pd.stdout.readinto(mv[k:])): k += r
+        if k < fsz: return None, None
+        if not yuv: return buf, buf.reshape(S, 2 * S, 3)
+        return buf, (buf[:S * 2 * S].reshape(S, 2 * S), buf[S * 2 * S:S * 2 * S * 5 // 4].reshape(S // 2, S), buf[S * 2 * S * 5 // 4:].reshape(S // 2, S))
+
+    def aimed(pj, view_fn, t):      # 화각이 함께 오면 격자를 그 화각으로 바꾼다. 차례대로 도는 before에서만 부른다
+        v = view_fn(t)
+        if isinstance(v, tuple): pj.zoom(v[1]); v = v[0]
+        return v
+
+    def before(pair, t):      # 이음새 이력을 고치는 일은 차례대로 여기서, 그리기는 여러 장을 함께
+        R, one = rot_fn(t), pair[0] if yuv else pair
+        return [{"flow": pj.flow(one)} if pj.early else {"grid": pj.grid(R.T @ aimed(pj, view_fn, t), one)} if pj.strip else {} for pj, _, _, view_fn in outputs]
+
+    def draw(pair, t, pre):
+        R = rot_fn(t)
+        return [pj(pair, None if "grid" in k else R.T @ view_fn(t), **k) for (pj, _, _, view_fn), k in zip(outputs, pre.result())]
+
+    def put():
+        buf, job = queue.popleft()
+        for e, x in zip(encs, job.result()):
+            for plane in (x if yuv else [x]): e.stdin.write(plane)
+        free.append(buf)
+
+    queue = deque()
     try:
-        while True:
-            buf = pd.stdout.read(fsz)
-            if len(buf) < fsz:
-                break
-            pair = np.frombuffer(buf, np.uint8).reshape(S, 2 * S, 3)
-            t = n / fps_f
-            R = rot_fn(t)
-            for (pj, _, _, view_fn), e in zip(outputs, encs):
-                e.stdin.write(pj(pair, R.T @ view_fn(t)).tobytes())
-            n += 1
+        with ThreadPoolExecutor(ahead) as ex, ThreadPoolExecutor(1) as line:      # line은 한 줄이라 before가 프레임 순서대로 돈다. 받기와 쓰기는 그동안 따로 간다
+            while (got := read())[0] is not None:
+                buf, pair = got
+                queue.append((buf, ex.submit(draw, pair, n / fps_f, line.submit(before, pair, n / fps_f))))
+                n += 1
+                if len(queue) >= ahead:
+                    put()
+            while queue:
+                put()
     finally:
         for e in encs:
             e.stdin.close()

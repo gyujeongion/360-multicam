@@ -65,8 +65,8 @@ def main():
                 wob.append(float(np.hypot(*(F - prevF[1]).transpose(2, 0, 1)).mean()))
             prevF = (st.last_cols.copy(), F)
         if n % a.every == 0 and n > 0:
-            xf, yf, alpha, _ = pjs["feather"].last
-            xb, yb, _, _ = pjs["band2"].last
+            xf, yf, alpha, *_ = pjs["feather"].last
+            xb, yb, *_ = pjs["band2"].last
             band, mid = (alpha > 0.2) & (alpha < 0.8), (alpha > 0.3) & (alpha < 0.7)
             body = ~((alpha > 0.001) & (alpha < 0.999))
             if band.sum() > 2000:

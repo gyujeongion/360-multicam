@@ -43,14 +43,15 @@ VIEW_HFOV, VIEW_W, VIEW_H = 100, 960, 540
 def frame_motion(src, start, dur, size=160):
     raw = subprocess.run(["ffmpeg", "-v", "error", "-hwaccel", "videotoolbox"] + (["-ss", str(start)] if start else []) +
                          (["-t", str(dur)] if dur else []) +
-                         ["-i", src, "-map", "0:0", "-vf", f"scale={size}:{size},format=gray", "-f", "rawvideo", "-"],
+                         ["-i", src, "-map", "0:0", "-vf", f"scale={size}:{size},format=gray", "-fps_mode", "passthrough", "-f", "rawvideo", "-"],      # 소리가 먼저 시작하는 구간에서 첫 장을 한 번 더 넣지 않게
                          capture_output=True, check=True).stdout
     fr = np.frombuffer(raw, np.uint8).reshape(-1, size, size).astype(np.float32)
     return np.abs(np.diff(fr, axis=0)).mean((1, 2))
 
 
-def build_imu(src, meta, out, start=0.0, fps=30000 / 1001, search=3.0):
-    """src 프레임 n의 시각 = start + n/fps (원본 기준). 구간 자르기 오차는 search초 안에서 상관으로 보정."""
+def build_imu(src, meta, out, start=0.0, fps=30000 / 1001, search=3.0, ref=None):
+    """src 프레임 n의 시각 = start + n/fps (원본 기준). 구간 자르기 오차는 search초 안에서 상관으로 보정.
+    ref(자이로 시각, 초)를 주면 그 순간의 카메라 정면이 yaw 0. 같은 파일의 다른 구간과 방향을 맞출 때 쓴다. 없으면 첫 프레임이 0."""
     imu = read_imu(meta)
     n = int(float(subprocess.check_output(["ffprobe", "-v", "error", "-count_packets", "-select_streams", "v:0",
                                            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", src])))
@@ -60,7 +61,7 @@ def build_imu(src, meta, out, start=0.0, fps=30000 / 1001, search=3.0):
                  if motion.std() > 0.5 else (0.0, float("nan")))
     if not (corr > 0.5):                       # 움직임이 적어 상관이 약하면 0 (정지 장면은 시간차 영향도 작음)
         off = 0.0
-    Rs = np.array(orientations(imu, vt, time_offset=off))
+    Rs = np.array(orientations(imu, vt, time_offset=off) if ref is None else orientations(imu, [ref - off, *vt], time_offset=off)[1:])
     np.savez_compressed(out, t=vt - start, R=Rs, time_offset=off, corr=corr)
     return {"frames": n, "time_offset": off, "corr": corr}
 
@@ -184,18 +185,32 @@ def track_paths(panorama, people, fps=TRACK_FPS):
     return paths
 
 
-def _detect_all(kit, eq, f):
-    """안정화 파노라마 전 방향 얼굴: [(yaw, pitch, emb|None, frontal)]."""
-    out = []
-    for vy in range(-180, 180, 60):                       # 60° 간격 100° 뷰 → 전 방향 겹쳐 덮음
-        view = _equirect_view(eq, vy, 0)
-        for x1, y1, x2, y2, score, row in kit.detect(view):
-            cx, cy = (x1 + x2) / 2 - VIEW_W / 2, (y1 + y2) / 2 - VIEW_H / 2
-            if abs(cx) > VIEW_W * 0.35:                    # 뷰 가장자리 중복은 이웃 뷰에 맡김
-                continue
-            d = _view_basis(vy, 0) @ (np.array([cx, cy, f]) / np.linalg.norm([cx, cy, f]))
-            frontal = float(np.hypot(row[4] - row[6], row[5] - row[7])) / max(row[2], 1) >= 0.35
-            out.append((*_dir_to_yaw_pitch(d), kit.embed(view, row) if frontal else None, frontal))
+def _lift(view):
+    """붉거나 푸른 조명 한 가지뿐인 화면 → 밝기만 남겨 명암을 편 화면. 빛깔이 고르면 없음(원래 화면이 더 잘 잡힌다)"""
+    m = np.sort(view.reshape(-1, 3).mean(0))
+    return cv2.cvtColor(cv2.createCLAHE(3, (4, 4)).apply(view.max(2)), cv2.COLOR_GRAY2BGR) if m[2] > 1.8 * m[1] else None
+
+
+def _detect_all(kit, eq, f, size=False, pitches=(0,)):
+    """안정화 파노라마 전 방향 얼굴: [(yaw, pitch, emb|None, frontal)]. size면 뒤에 얼굴 높이(도).
+    뷰 하나는 위로 29도까지다. 카메라를 가슴 높이로 들면 얼굴이 35-55도 위에 있으므로, 그런 촬영도 받는 쪽은 pitches에 위를 더한다."""
+    out, seen = [], []
+    for vp in pitches:
+        for vy in range(-180, 180, 60):                   # 60° 간격 100° 뷰 → 전 방향 겹쳐 덮음
+            view = _equirect_view(eq, vy, vp)
+            got = kit.detect(view)
+            if len(pitches) > 1 and (v := _lift(view)) is not None: got = got + kit.detect(v)
+            for x1, y1, x2, y2, score, row in got:
+                cx, cy = (x1 + x2) / 2 - VIEW_W / 2, (y1 + y2) / 2 - VIEW_H / 2
+                if abs(cx) > VIEW_W * 0.35:                # 뷰 가장자리 중복은 이웃 뷰에 맡김
+                    continue
+                d = _view_basis(vy, vp) @ (np.array([cx, cy, f]) / np.linalg.norm([cx, cy, f]))
+                tall = math.degrees((y2 - y1) / f) * f * f / (f * f + cx * cx + cy * cy)
+                if len(pitches) > 1:                       # 위쪽 뷰와 명암을 편 화면은 같은 얼굴을 또 찾는다
+                    if any(math.degrees(math.acos(min(1, float(d @ e)))) < max(5, .6 * tall) for e in seen): continue
+                    seen.append(d)
+                frontal = float(np.hypot(row[4] - row[6], row[5] - row[7])) / max(row[2], 1) >= 0.35
+                out.append((*_dir_to_yaw_pitch(d), kit.embed(view, row) if frontal else None, frontal, *([tall] if size else [])))
     return out
 
 
